@@ -1,10 +1,61 @@
 #!/usr/bin/bash
+sett -o nounset
+
+log() { printf '%s %s\n' "$(date -Is --utc)" "$*" >&2; }
+trap 'log "failed at line $LINENO"' ERR
+
+# run_weekly <stamp_name> <command...>
+# Runs <command...> unless it succeeded within the last 7 days.
+# Returns 0 if the command ran (or was skipped), non-zero on failure.
+run_weekly() {
+	local name=$1
+	shift
+
+	local interval=$((7 * 24 * 60 * 60))  # 1 week
+	local stamp_dir="${XDG_STATE_HOME:-$HOME/.local/state}/run_weekly"
+	local stamp_file="$stamp_dir/$name.last"
+
+	mkdir -p "$stamp_dir"
+
+	# Per-name lock so concurrent calls for the same job are safe
+	local lock_file="$stamp_file.lock"
+	exec {lock_fd}>"$lock_file"
+	flock --nonblock "$lock_fd" || { log "$name: another instance running, skipping"; return 0; }
+
+	local last=0
+	if [[ -r "$stamp_file" ]]; then
+		read -r last < "$stamp_file" || last=0
+		[[ "$last" =~ ^[0-9]+$ ]] || last=0
+	fi
+
+	local now
+	now=$(date +%s)
+
+	if (( now - last < interval )); then
+		log "$name: skipping, last run $(( (now - last) / 86400 )) day(s) ago"
+		return 0
+	fi
+
+	"$@"
+	printf '%s\n' "$now" > "$stamp_file"
+	log "$name: run complete"
+}
+
+update_python() {
+	uv tool upgrade --all
+	run_weekly uv-update-python-interpreter uv python upgrade
+}
+
 { pipx upgrade-all --include-injected --verbose; } &
 { cargo install-update --all; } &
-{ uv tool upgrade --all; } &
 { npm update -g; } &
 { sudo flatpak update --system -y; } &
 { flatpak update --user -y; } &
-{ deno upgrade; } &
-{ bin update --all; } &
+{ run_weekly update-deno deno upgrade; } &
+{ run_weekly update-python update-python; } &
+# { bin update --all; } &
+# Upgrade all installed Python versions
+# uv python upgrade
+# First, manually install latest version: uv python install 3.15 --default
 wait
+
