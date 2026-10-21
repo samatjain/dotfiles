@@ -1,0 +1,2 @@
+#!/usr/bin/env sh
+rm -f ${XDG_CONFIG_HOME}/fontconfig/conf.d/02-monospace-antialiasing.conf
