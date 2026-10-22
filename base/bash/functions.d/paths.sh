@@ -73,3 +73,8 @@ fix-permissions() {
 backup-file() {
 	cp -av "$1" "$1".$(date '+%Y%m%d-%H%M%S' -r "$1").bak
 }
+
+empty() {
+	fdfind -uu . --type directory --type empty
+	fdfind -uu . --type file --type empty
+}
