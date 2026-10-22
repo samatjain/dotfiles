@@ -1,0 +1,194 @@
+#!/usr/bin/env -S pipx run --path
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#     "glom>=24.11.0",
+#     "rich>=14.2.0",
+# ]
+# ///
+"""
+Requirements:
+• sudo apt install -y python3-pip python3-setuptools
+• sudo pip3 install glom
+
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+
+import unittest
+
+from collections import namedtuple
+from typing import Tuple
+from ipaddress import IPv6Address
+from pprint import pprint  # NOQA
+
+import glom as glom_module
+from glom import glom, Coalesce, SKIP, Invoke
+
+# Pretty tracebacks
+try:
+    import rich.traceback
+
+    rich.traceback.install()
+except ImportError:
+    pass
+
+
+InterfaceName = str
+IPv6AddrOnInterface = namedtuple("IPv6AddrOnInterface", ["interface", "addr", "lifetime"])
+
+
+def SortByLifetimeAndAddrLength(v: IPv6AddrOnInterface) -> Tuple[int, int]:
+    if v.lifetime == 4294967295:
+        return (0, 0)
+    return (v.lifetime, len(v.addr))
+
+
+def RemoveULA(v: IPv6AddrOnInterface) -> bool:
+    if v.addr.startswith("fc") or v.addr.startswith("fd"):
+        return False
+    return True
+
+
+def DetermineBestAddressOld(json_parsed: str, verbose: bool = False) -> IPv6Address:
+    spec = {
+        "interface": [("addr_info", [Coalesce("dev", default=SKIP)])],
+        "addr": [("addr_info", [Coalesce("local", default=SKIP)])],
+        "lifetime": [("addr_info", [Coalesce("valid_life_time", default=SKIP)])],
+    }
+
+    r = glom(json_parsed, spec)
+
+    r = zip(*r["interface"], *r["addr"], *r["lifetime"])
+    r = (IPv6AddrOnInterface(*i) for i in r)
+    r = sorted(r, key=SortByLifetimeAndAddrLength)
+    r = list(filter(RemoveULA, r))
+
+    if verbose:
+        print(r)
+
+    best_address = r[0].addr if len(r) > 0 else "doesn't exist"
+    return IPv6Address(best_address)
+
+
+def DetermineBestAddress(json_parsed: str, verbose: bool = False) -> IPv6Address:
+    """Parse."""
+    # spec1 = [('addr_info', [Coalesce({'interface': 'dev', 'addr': 'local', 'lifetime': 'valid_life_time'}, default=SKIP)])]
+
+    inner_spec = [
+        Coalesce(
+            Invoke(IPv6AddrOnInterface).star(
+                kwargs={"interface": "dev", "addr": "local", "lifetime": "valid_life_time"}
+            ),
+            default=SKIP,
+        )
+    ]
+    spec = [("addr_info", inner_spec)]
+
+    r = glom(json_parsed, spec)
+    r = glom_module.flatten(r)
+
+    r = sorted(r, key=SortByLifetimeAndAddrLength)
+    r = list(filter(RemoveULA, r))
+
+    if verbose:
+        pprint(r)
+
+    best_address = r[0].addr if len(r) > 0 else "doesn't exist"
+    return IPv6Address(best_address)
+
+
+def GetBestInterface(ip_output: str = "") -> InterfaceName:
+    """Determine "best" interface on which to fetch addresses, e.g. the interface w/ the default route."""
+    try:
+        # NOTE: -d causes problems on versions of ip, e.g. Debian 10
+        if not ip_output:
+            cmd = f"ip -j -6 route show default"
+            cp = subprocess.run(cmd.split(), capture_output=True)
+            ip_output = cp.stdout
+            if cp.returncode != 0:
+                raise Exception(f"{cmd} returned non-zero after exit")
+
+        if not ip_output:
+            raise Exception(f"`{cmd}` returned no output")
+
+        json_parsed = json.loads(ip_output)
+
+        spec = ["dev"]
+        interface = glom(json_parsed, spec)
+        interface = interface[0]
+    except:
+        raise Exception("Unable to determine best interface")
+
+    return interface
+
+
+def GetIPAddressesJson(interface: InterfaceName) -> str:
+    try:
+        # -o is needed to output 'dev'
+        cmd = f"ip -o -j -d -6 addr show primary scope global {interface}"
+        cp = subprocess.run(cmd.split(), capture_output=True)
+        stdout = cp.stdout
+
+        if cp.returncode != 0 or not stdout:
+            raise Exception(f"`{cmd}` returned no output")
+
+    except:
+        raise Exception(f"Unable to determine IP addresses for interface {interface}")
+    return stdout
+
+
+class TestMain(unittest.TestCase):
+    """Tests."""
+
+    def test_DetermineBestAddress_Old(self):
+        raw = """[{"addr_info":[{},{},{},{},{},{},{},{},{},{},{},{},{},{},{"index":3,"dev":"eno1","family":"inet6","local":"2604:5500:c223:e200::625","prefixlen":128,"scope":"global","dynamic":true,"noprefixroute":true,"valid_life_time":29061437,"preferred_life_time":17235437},{"index":3,"dev":"eno1","family":"inet6","local":"fd41:4e80:82b0::625","prefixlen":128,"scope":"global","noprefixroute":true,"valid_life_time":4294967295,"preferred_life_time":4294967295},{"index":3,"dev":"eno1","family":"inet6","local":"fd41:4e80:82b0:0:48dc:f359:ad2:598d","prefixlen":64,"scope":"global","mngtmpaddr":true,"noprefixroute":true,"valid_life_time":4294967295,"preferred_life_time":4294967295},{"index":3,"dev":"eno1","family":"inet6","local":"2604:5500:c223:e200:c991:f942:c863:dc1d","prefixlen":64,"scope":"global","dynamic":true,"mngtmpaddr":true,"noprefixroute":true,"valid_life_time":29061437,"preferred_life_time":17235437},{}]}]"""
+
+        d = json.loads(raw)
+        r = DetermineBestAddress(d)
+        r_old = DetermineBestAddressOld(d)
+        self.assertEqual(r, r_old)
+
+    def test_DetermineBestAddress(self):
+        raw = """[{"addr_info":[{},{},{},{},{},{},{},{},{},{},{},{},{},{},{"index":3,"dev":"eno1","family":"inet6","local":"2604:5500:c223:e200::625","prefixlen":128,"scope":"global","dynamic":true,"noprefixroute":true,"valid_life_time":29061437,"preferred_life_time":17235437},{"index":3,"dev":"eno1","family":"inet6","local":"fd41:4e80:82b0::625","prefixlen":128,"scope":"global","noprefixroute":true,"valid_life_time":4294967295,"preferred_life_time":4294967295},{"index":3,"dev":"eno1","family":"inet6","local":"fd41:4e80:82b0:0:48dc:f359:ad2:598d","prefixlen":64,"scope":"global","mngtmpaddr":true,"noprefixroute":true,"valid_life_time":4294967295,"preferred_life_time":4294967295},{"index":3,"dev":"eno1","family":"inet6","local":"2604:5500:c223:e200:c991:f942:c863:dc1d","prefixlen":64,"scope":"global","dynamic":true,"mngtmpaddr":true,"noprefixroute":true,"valid_life_time":29061437,"preferred_life_time":17235437},{}]}]"""
+
+        d = json.loads(raw)
+        r = DetermineBestAddress(d)
+        self.assertEqual(IPv6Address("2604:5500:c223:e200::625"), r)
+
+    def test_GetBestInterface(self):
+        raw = """[{"dst":"default","gateway":"fe80::20d:b9ff:fe49:b6a9","dev":"eno1","protocol":"ra","metric":100,"flags":[],"pref":"medium"}]"""
+
+        r = GetBestInterface(ip_output=raw)
+        self.assertEqual(r, "eno1")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--verbose", "-v", action="store_true", default=False)
+    parser.add_argument("--interface", "-i")
+    parser.add_argument("--test", action="store_true", help="Run built-in tests")
+    args = parser.parse_args()
+
+    verbose = args.verbose
+
+    if args.test:
+        import doctest
+
+        doctest.testmod()
+        suite = unittest.TestLoader().loadTestsFromTestCase(TestMain)
+        unittest.TextTestRunner(verbosity=2).run(suite)
+        sys.exit()
+
+    best_interface = GetBestInterface() if not args.interface else args.interface
+    if verbose:
+        print(f"Using interface: {best_interface}")
+
+    json_parsed = json.loads(GetIPAddressesJson(best_interface))
+    ba = DetermineBestAddress(json_parsed, args.verbose)
+    print(ba)
