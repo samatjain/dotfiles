@@ -26,6 +26,7 @@ alias ls="ls --color=auto -b -T 0 -h"
 # alias lll="ls --color=yes -b -T 0 -l -h | less -r"
 alias l=exa
 alias ll="exa --long --no-permissions --no-user --sort=new"
+alias llr="exa --long --no-permissions --no-user --sort=new --time-style=relative"
 alias lln="exa --long --no-permissions --no-user --sort=name"
 alias lls="exa --long --no-permissions --no-user --sort=size"
 llp () {
